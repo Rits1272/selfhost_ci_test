@@ -1,0 +1,79 @@
+# Proves a GitHub Actions job can run on Paygress-rented compute.
+#
+# Deliberately mirrors the shape of ngx-l402's real pipeline in
+# miniature: a Docker build with BuildKit cache mounts, plus a
+# multi-container compose stack. Those are the two things that need
+# a working Docker daemon inside the rented box, which is the whole
+# question a self-hosted runner has to answer.
+#
+# `runs-on` must match the labels `paygress-cli ci runner` registers
+# (default: self-hosted,paygress). A mismatch queues the job forever
+# against a runner that never claims it.
+name: Paygress CI
+
+on:
+  push:
+  workflow_dispatch:
+
+# Read-only by default. A job running on rented compute should never
+# hold a token that can write to the repo — the provider can read
+# everything the job touches.
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Smoke test on rented compute
+    runs-on: [self-hosted, paygress]
+    # Non-negotiable on pay-per-second compute: a hung job burns the
+    # lease until it expires. ngx-l402 has a real run that hit
+    # GitHub's 6-hour ceiling with no timeout set.
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Report what we are running on
+        run: |
+          echo "host   : $(hostname)"
+          echo "kernel : $(uname -r)"
+          echo "cpus   : $(nproc)"
+          echo "memory : $(free -h | awk '/^Mem:/{print $2}')"
+          echo "disk   : $(df -h / | awk 'NR==2{print $4}') free"
+
+      - name: Docker daemon is reachable
+        run: |
+          docker version --format 'server {{.Server.Version}}'
+          docker info --format 'storage-driver {{.Driver}}'
+
+      - name: Build with BuildKit cache mounts
+        run: |
+          cat > Dockerfile.test <<'EOF'
+          FROM alpine
+          RUN --mount=type=cache,target=/cache \
+              echo "cache-mount-ok" > /cache/probe && cat /cache/probe
+          RUN echo "built on $(uname -n)" > /built.txt
+          EOF
+          docker build -f Dockerfile.test -t paygress-smoke .
+          docker run --rm paygress-smoke cat /built.txt
+
+      - name: Multi-container compose stack
+        run: |
+          cat > compose.test.yml <<'EOF'
+          services:
+            redis:
+              image: redis:7.2
+              ports: ["6379:6379"]
+            web:
+              image: nginx:alpine
+              ports: ["8080:80"]
+          EOF
+          docker compose -f compose.test.yml up -d
+          sleep 10
+          docker compose -f compose.test.yml ps
+          docker exec $(docker compose -f compose.test.yml ps -q redis) redis-cli ping
+          curl -fsS -o /dev/null -w 'nginx HTTP %{http_code}\n' http://localhost:8080
+          docker compose -f compose.test.yml down -v
+
+      - name: Done
+        run: echo "CI ran on compute rented with ecash."
