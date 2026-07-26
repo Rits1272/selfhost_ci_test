@@ -1,4 +1,6 @@
-# Proves a GitHub Actions job can run on Paygress-rented compute.
+# Proves a GitHub Actions job can run on Paygress-rented compute —
+# fully self-provisioning: every push mints ecash, rents a box from
+# the paygress marketplace, and runs the smoke test on it.
 #
 # Deliberately mirrors the shape of ngx-l402's real pipeline in
 # miniature: a Docker build with BuildKit cache mounts, plus a
@@ -6,9 +8,13 @@
 # a working Docker daemon inside the rented box, which is the whole
 # question a self-hosted runner has to answer.
 #
-# `runs-on` must match the labels `paygress-cli ci runner` registers
-# (default: self-hosted,paygress). A mismatch queues the job forever
-# against a runner that never claims it.
+# Repo configuration:
+#   secrets.CI_RUNNER_PAT    token with Administration:RW on this repo
+#   vars.PAYGRESS_PROVIDER   provider name/ID (CIRunner)
+#   vars.PAYGRESS_CI_MINT    auto-pay mint the provider whitelists
+#   vars.PAYGRESS_CI_SATS    token size per run
+#   vars.PAYGRESS_CI_IMAGE   optional prebaked image alias
+
 name: Paygress CI
 
 on:
@@ -22,9 +28,51 @@ permissions:
   contents: read
 
 jobs:
+  spawn-runner:
+    name: Spawn paygress runner
+    runs-on: ubuntu-latest
+    steps:
+      # This repo has no paygress checkout, so the CLI installs from
+      # git main. The binary is cached; bump the key suffix to force
+      # a rebuild against a newer paygress revision.
+      - name: Cache paygress-cli
+        id: cli-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/paygress-cli
+          key: paygress-cli-git-main-v1-${{ runner.os }}
+      - name: Install paygress-cli
+        if: steps.cli-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+          cargo install --git https://github.com/DhananjayPurohit/paygress \
+            paygress-cli --locked
+      - name: Install sshpass
+        run: sudo apt-get update && sudo apt-get install -y sshpass
+      - name: Mint CI token
+        run: |
+          TOKEN=$(paygress-cli wallet mint \
+            --mint "${{ vars.PAYGRESS_CI_MINT }}" \
+            --amount "${{ vars.PAYGRESS_CI_SATS }}")
+          echo "::add-mask::$TOKEN"
+          echo "TOKEN=$TOKEN" >> "$GITHUB_ENV"
+      # No --skip-docker: the smoke test needs a Docker daemon. The
+      # prebaked image ships one; the stock fallback installs it.
+      - name: Rent runner
+        run: |
+          paygress-cli ci runner \
+            --repo "${{ github.repository }}" \
+            --provider "${{ vars.PAYGRESS_PROVIDER }}" \
+            --tier "${{ vars.PAYGRESS_CI_TIER || 'ci' }}" \
+            --token "$TOKEN" \
+            --image "${{ vars.PAYGRESS_CI_IMAGE || 'ubuntu:24.04' }}" \
+            --labels "self-hosted,paygress,run-${{ github.run_id }}" \
+            --github-token "${{ secrets.CI_RUNNER_PAT }}"
+
   smoke:
     name: Smoke test on rented compute
-    runs-on: [self-hosted, paygress]
+    needs: spawn-runner
+    runs-on: [self-hosted, paygress, "run-${{ github.run_id }}"]
     # Non-negotiable on pay-per-second compute: a hung job burns the
     # lease until it expires. ngx-l402 has a real run that hit
     # GitHub's 6-hour ceiling with no timeout set.
